@@ -4,3 +4,8 @@ state/
 sea-config.json
 demo.log
 debug-*.log
+.npm-cache/
+audit.json
+fixture-*/
+
+native/target/

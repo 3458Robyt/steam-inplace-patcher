@@ -13,20 +13,19 @@ const crypto = require('crypto');
 const {execSync} = require('child_process');
 const {loadManifest, buildPlan, schedule} = require('./plan.js');
 const gui = require('./gui.js');
-const {verifyFiles} = require('./verification.js');
 
 // as a single .exe, keep state next to the exe
 const HERE = require('node:sea').isSea() ? path.dirname(process.execPath) : __dirname;
-const debug = require('./debug.js').createDebug(process.argv.slice(2), HERE);
+const debug = require('./debug.js').createDebug([], HERE);
 if (debug.enabled) {
 	console.log('Debug log:', debug.file);
 	debug.write('startup', {node: process.version, platform: process.platform, arch: process.arch, sea: require('node:sea').isSea()});
 	debug.instrumentCompression(require('steam-user/components/cdn_compression.js'));
 	process.on('warning', e => debug.error('warning', e));
 }
-const STEAM = findSteam();
-const STATE = path.join(HERE, 'state');
-const TOKEN = path.join(STATE, 'refresh-token.txt');
+const STEAM = require.main === module ? findSteam() : null;
+const STATE = process.env.ARK_PATCH_STATE || path.join(HERE, 'state');
+const {checkedPath, preflight, backup, parkStaging, atomicWrite} = require('./safety');
 
 const sha1 = buf => crypto.createHash('sha1').update(buf).digest('hex');
 const gib = n => (n / 2 ** 30).toFixed(2) + ' GiB';
@@ -36,11 +35,7 @@ const log = (...a) => {
 	debug.write('message', {message: a.join(' ')});
 	gui.set({message: a.join(' ')});
 };
-const verificationLog = message => {
-	console.log(new Date().toLocaleTimeString(), message);
-	debug.write('message', {message});
-	gui.setVerification({message});
-};
+
 
 function findSteam() {
 	try {
@@ -112,6 +107,8 @@ function openGame(app) {
 		const file = `${lib}\\steamapps\\appmanifest_${app}.acf`;
 		if (fs.existsSync(file)) {
 			const acf = parseAcf(file);
+			if (acf.app !== app || !acf.depots.length) throw new Error('Invalid local Steam app manifest');
+			checkedPath(path.join(lib, 'steamapps', 'common'), acf.installdir);
 			return {...acf, lib, dir: `${lib}\\steamapps\\common\\${acf.installdir}`, state: path.join(STATE, String(app))};
 		}
 	}
@@ -120,29 +117,9 @@ function openGame(app) {
 
 // ---------- Steam process ----------
 
-function steamRunning() {
-	try {
-		return /steam\.exe/i.test(execSync('tasklist /FI "IMAGENAME eq steam.exe" /NH', {encoding: 'utf8'}));
-	} catch (e) {
-		return false;
-	}
-}
-
-// Steam must not touch the game (or its app manifest) while we patch
-async function closeSteam() {
-	if (!steamRunning()) return;
-	log('Closing Steam...');
-	try {
-		execSync(`"${STEAM}\\steam.exe" -shutdown`, {stdio: 'ignore', timeout: 15000});
-	} catch (e) {}
-	for (let i = 0; i < 30 && steamRunning(); i++) await sleep(1000);
-	if (steamRunning()) {
-		log('Steam did not exit in time, forcing it to close...');
-		try { execSync('taskkill /F /IM steam.exe', {stdio: 'ignore'}); } catch (e) {}
-		for (let i = 0; i < 10 && steamRunning(); i++) await sleep(1000);
-	}
-	if (steamRunning()) throw new Error('Could not close Steam; exit it via the tray icon and start again');
-	await sleep(2000);
+function requireClosed() {
+	const out = execSync('tasklist /FO CSV /NH', {encoding: 'utf8', timeout: 15000});
+	if (/"(?:steam|ArkAscended(?:_BE)?)\.exe"/i.test(out)) throw new Error('Exit ARK and Steam manually');
 }
 
 function progress(label, total) {
@@ -158,8 +135,7 @@ function progress(label, total) {
 			const rate = doneBytes / Math.max(1, (now - start) / 1000);
 			const eta = rate > 0 ? Math.round((total - doneBytes) / rate / 60) : '?';
 			const message = `${label}: ${gib(doneBytes)} / ${gib(total)} (${(100 * doneBytes / total).toFixed(1)}%), ${(rate / 2 ** 20).toFixed(0)} MiB/s, ~${eta} min left`;
-			if (label === 'verify') verificationLog(message);
-			else log(message);
+			log(message);
 		},
 	};
 }
@@ -168,63 +144,94 @@ function progress(label, total) {
 
 async function login() {
 	const SteamUser = require('steam-user');
-	const client = new SteamUser({enablePicsCache: false, autoRelogin: true});
+	const {cacheDepotKeys} = require('./session-depot-cache');
+	const client = new SteamUser({enablePicsCache: false, autoRelogin: false, dataDirectory: null});
 	client.on('error', e => {
 		debug.error('steam-error', e);
 		log('Steam error:', e.message);
 	});
 
-	let refreshToken = fs.existsSync(TOKEN) ? fs.readFileSync(TOKEN, 'utf8').trim() : null;
-	if (!refreshToken) refreshToken = await qrLogin();
+	const refreshToken = await qrLogin();
 
 	await new Promise((resolve, reject) => {
 		client.once('loggedOn', resolve);
 		client.once('error', reject);
 		client.logOn({refreshToken, logonID: 0x41524B});
 	});
-	client.on('refreshToken', t => fs.writeFileSync(TOKEN, t));
+	cacheDepotKeys(client);
 	log('Logged in to Steam as', client.steamID.getSteamID64());
 	return client;
 }
 
 async function qrLogin() {
 	const {LoginSession, EAuthTokenPlatformType} = require('steam-session');
-	const qrcode = require('qrcode-terminal');
+	const {showLocalQr} = require('./local-qr');
 	const session = new LoginSession(EAuthTokenPlatformType.SteamClient);
 	session.loginTimeout = 5 * 60 * 1000;
-	const {qrChallengeUrl} = await session.startWithQR();
-	console.log('\nScan this QR code with the Steam app on your phone (Steam Guard > scan QR code):\n');
-	qrcode.generate(qrChallengeUrl, {small: true});
-	await gui.showQr(qrChallengeUrl);
-	gui.set({message: 'Log in: scan the QR code with the Steam app on your phone'});
-	return new Promise((resolve, reject) => {
+	let qrPage;
+	const authenticated = new Promise((resolve, reject) => {
 		session.on('remoteInteraction', () => log('QR scanned, confirm the login in the Steam app...'));
-		session.on('authenticated', () => {
-			gui.showQr(null);
-			fs.writeFileSync(TOKEN, session.refreshToken);
-			resolve(session.refreshToken);
-		});
-		session.on('timeout', () => reject(new Error('QR login timed out, run again')));
-		session.on('error', reject);
+		session.once('authenticated', () => resolve(session.refreshToken));
+		session.once('timeout', () => reject(new Error('QR login timed out, run again')));
+		session.once('error', reject);
 	});
+	// Attach immediately so a transport error during QR creation is not unhandled.
+	authenticated.catch(() => {});
+	try {
+		const {qrChallengeUrl} = await session.startWithQR();
+		qrPage = await showLocalQr(qrChallengeUrl);
+		console.log('Open the local QR page in your browser, then scan it in Steam Guard:');
+		console.log(qrPage.page);
+		return await authenticated;
+	} finally {
+		qrPage?.close();
+		session.cancelLoginAttempt();
+	}
 }
 
 // ---------- manifests ----------
 
 // latest manifest id per installed depot, from Steam (online) or the newest one in depotcache (offline)
+function resolveTargets(game, info, dlcs) {
+	const allowed = new Set(String(info.extended?.listofdlc || '').split(',').map(Number));
+	return new Map(game.depots.map(({depot}) => {
+		let entry = info.depots[depot];
+		let owner = game.app;
+		if (!entry && allowed.has(depot)) {
+			const dlc = dlcs[depot]?.appinfo;
+			const candidate = dlc?.depots?.[depot];
+			if (Number(dlc?.common?.parent) === game.app && Number(candidate?.dlcappid) === depot) {
+				entry = candidate;
+				owner = depot;
+			}
+		}
+		const m = entry?.manifests?.[game.branch];
+		const id = typeof m === 'object' && m !== null ? m.gid : m;
+		if (!/^\d+$/.test(String(id))) throw new Error('Missing target manifest for installed depot ' + depot);
+		return [depot, {id: String(id), owner}];
+	}));
+}
+
 async function latestManifests(client, game) {
 	const latest = new Map();
+	const owners = new Map();
 	let buildid = game.target;
 	if (client) {
 		const {apps} = await client.getProductInfo([game.app], [], true);
-		const info = apps[game.app] && apps[game.app].appinfo;
-		if (!info || !info.depots) throw new Error(`No depot info for app ${game.app}; do you own it?`);
-		const branch = info.depots.branches && info.depots.branches[game.branch];
-		if (!branch) throw new Error(`Branch "${game.branch}" not found for app ${game.app}`);
+		const info = apps[game.app]?.appinfo;
+		if (!info?.depots) throw new Error('No depot info for installed game');
+		const branch = info.depots.branches?.[game.branch];
+		if (!branch) throw new Error('Installed branch is not available');
 		buildid = branch.buildid;
-		for (const d of game.depots) {
-			const m = info.depots[d.depot] && info.depots[d.depot].manifests && info.depots[d.depot].manifests[game.branch];
-			if (m) latest.set(d.depot, typeof m === 'object' ? m.gid : m);
+		if (game.target && game.target !== '0' && String(buildid) !== game.target) {
+			throw new Error('Steam now offers another build. Refresh the pending update in the official client before continuing.');
+		}
+		const allowed = new Set(String(info.extended?.listofdlc || '').split(',').map(Number));
+		const missing = game.depots.filter(d => !info.depots[d.depot] && allowed.has(d.depot)).map(d => d.depot);
+		const dlcs = missing.length ? (await client.getProductInfo(missing, [], true)).apps : {};
+		for (const [depot, target] of resolveTargets(game, info, dlcs)) {
+			latest.set(depot, target.id);
+			owners.set(depot, target.owner);
 		}
 		log(`${game.name}: installed build ${game.buildid}, latest build ${buildid}${game.branch !== 'public' ? ` (branch ${game.branch})` : ''}`);
 	} else {
@@ -236,18 +243,18 @@ async function latestManifests(client, game) {
 			if (newest) latest.set(d.depot, newest[0].slice(String(d.depot).length + 1, -9));
 		}
 	}
-	return {latest, buildid};
+	return {latest, owners, buildid};
 }
 
 // from Steam's depotcache when present, else from the CDN (cached in state\<app>)
-async function fetchManifest(client, game, depot, id) {
+async function fetchManifest(client, game, depot, id, owner = game.app) {
 	let file = `${STEAM}\\depotcache\\${depot}_${id}.manifest`;
 	if (!fs.existsSync(file)) {
 		file = path.join(game.state, `${depot}_${id}.manifest`);
 		if (!fs.existsSync(file)) {
 			if (!client) throw new Error(`Manifest ${depot}_${id} not cached locally; run apply to download it`);
 			log(`Downloading manifest ${depot}_${id}...`);
-			const {manifest} = await client.getRawManifest(game.app, depot, id, game.branch);
+			const {manifest} = await client.getRawManifest(owner, depot, id, game.branch);
 			fs.writeFileSync(file, manifest);
 		}
 	}
@@ -257,7 +264,7 @@ async function fetchManifest(client, game, depot, id) {
 		// downloaded manifests have encrypted filenames
 		const ContentManifest = require('steam-user/components/content_manifest.js');
 		const m = ContentManifest.parse(fs.readFileSync(file));
-		ContentManifest.decryptFilenames(m, (await client.getDepotDecryptionKey(game.app, depot)).key);
+		ContentManifest.decryptFilenames(m, (await client.getDepotDecryptionKey(owner, depot)).key);
 		return normalize(m);
 	}
 }
@@ -274,19 +281,20 @@ function normalize(m) {
 
 // one entry per depot that has a newer manifest
 async function prepare(client, game) {
-	fs.mkdirSync(game.state, {recursive: true});
-	const {latest, buildid} = await latestManifests(client, game);
+	if (client) fs.mkdirSync(game.state, {recursive: true});
+	const {latest, owners, buildid} = await latestManifests(client, game);
 	const jobs = [];
 	for (const d of game.depots) {
 		const newId = latest.get(d.depot);
 		if (!newId || newId === d.manifest) continue;
-		const oldM = await fetchManifest(client, game, d.depot, d.manifest);
-		const newM = await fetchManifest(client, game, d.depot, newId);
+		const owner = owners.get(d.depot) || game.app;
+		const oldM = await fetchManifest(client, game, d.depot, d.manifest, owner);
+		const newM = await fetchManifest(client, game, d.depot, newId, owner);
 		const plan = buildPlan(oldM, newM);
 		const sched = schedule(plan);
 		const dir = path.join(game.state, String(d.depot));
-		fs.mkdirSync(dir, {recursive: true});
-		jobs.push({depot: d.depot, oldId: d.manifest, newId, newM, plan, sched, dir});
+		if (client) fs.mkdirSync(dir, {recursive: true});
+		jobs.push({owner, depot: d.depot, oldId: d.manifest, newId, newM, plan, sched, dir});
 	}
 	return {jobs, buildid};
 }
@@ -299,19 +307,29 @@ function summary(job) {
 }
 
 const patchBytes = job => job.sched.steps.reduce((s, x) => s + (x.stash ? 0 : x.op.len), 0);
-const verifyBytes = job => job.plan.files.reduce((s, f) => s + f.size, 0);
 
 // ---------- downloading ----------
 
 class Downloader {
-	constructor(client, app, depot) {
-		Object.assign(this, {client, app, depot, servers: null, next: 0});
+	constructor(client, app, depot, delay = sleep) {
+		Object.assign(this, {client, app, depot, delay, servers: null, pendingServers: null, next: 0, cooldowns: new Map()});
+	}
+	async loadServers() {
+		if (!this.pendingServers) this.pendingServers = this.client.getContentServers(this.app)
+			.then(({servers}) => {
+				if (!servers?.length) throw new Error('Steam returned no content servers');
+				return servers;
+			}).finally(() => { this.pendingServers = null; });
+		this.servers = await this.pendingServers;
 	}
 	async chunk(sha) {
-		if (!this.servers) this.servers = (await this.client.getContentServers(this.app)).servers;
+		if (!this.servers) await this.loadServers();
 		let lastErr;
-		for (let attempt = 0; attempt < 8; attempt++) {
-			const server = this.servers[this.next++ % this.servers.length];
+		for (let attempt = 0; attempt < 12; attempt++) {
+			if (attempt && attempt % 4 === 0) await this.loadServers();
+			const eligible = this.servers.filter(s => (this.cooldowns.get(s.Host) || 0) <= Date.now());
+			const pool = eligible.length ? eligible : this.servers;
+			const server = pool[this.next++ % pool.length];
 			const details = {app: this.app, depot: this.depot, sha, attempt: attempt + 1,
 				server: server.Host, vhost: server.vhost, https: server.https_support};
 			const started = Date.now();
@@ -319,12 +337,14 @@ class Downloader {
 			try {
 				const {chunk} = await debug.run(details, () => this.client.downloadChunk(this.app, this.depot, sha, server));
 				debug.write('chunk-complete', {...details, bytes: chunk.length, elapsedMs: Date.now() - started});
+				if (sha1(chunk) !== sha) throw new Error('Downloaded chunk failed integrity check');
 				return chunk;
 			} catch (e) {
 				debug.error('chunk-failed', e, {...details, elapsedMs: Date.now() - started});
-				if (debug.enabled) console.error(`[debug] chunk ${sha}, attempt ${attempt + 1}/8, server ${server.Host}: ${e.message}`);
+				if (debug.enabled) console.error(`[debug] chunk ${sha}, attempt ${attempt + 1}/12, server ${server.Host}: ${e.message}`);
 				lastErr = e;
-				await sleep(500 * (attempt + 1));
+				this.cooldowns.set(server.Host, Date.now() + 60000);
+				await this.delay(Math.min(4000, 500 * (attempt + 1)));
 			}
 		}
 		throw new Error(`chunk ${sha} failed: ${lastErr && lastErr.message}`);
@@ -350,14 +370,15 @@ async function downloadAll(dl, job) {
 	log(`depot ${job.depot}: downloading ${todo.length} chunks (${gib(total)}), ${Object.keys(index).length} already in the stash`);
 	const prog = progress('download', total);
 	let i = 0, sinceSave = 0;
-	const save = () => fs.writeFileSync(indexFile, JSON.stringify(index));
+	const save = () => atomicWrite(indexFile, JSON.stringify(index));
 	const worker = async () => {
 		while (i < todo.length) {
 			const op = todo[i++];
 			const data = await dl.chunk(op.sha);
+			if (data.length !== op.len || sha1(data) !== op.sha) throw new Error('Invalid downloaded chunk');
 			const pos = end;
 			end += data.length;
-			await fh.write(data, 0, data.length, pos);
+			await writeAt(fh, data, pos);
 			index[op.sha] = {pos, len: data.length};
 			prog.add(op.compressed);
 			if (++sinceSave >= 200) {
@@ -367,9 +388,13 @@ async function downloadAll(dl, job) {
 			}
 		}
 	};
-	await Promise.all(Array.from({length: 16}, worker));
-	await fh.sync();
-	save();
+	const outcomes = await Promise.allSettled(Array.from({length: 16}, worker));
+	const failure = outcomes.find(x => x.status === 'rejected');
+	try {
+		await fh.sync();
+		save();
+	} catch (e) { await fh.close(); throw e; }
+	if (failure) { await fh.close(); throw failure.reason; }
 	return {fh, index};
 }
 
@@ -378,7 +403,7 @@ async function downloadAll(dl, job) {
 async function openGameFile(game, name, handles) {
 	const k = name.toLowerCase();
 	if (handles.has(k)) return handles.get(k);
-	const full = path.join(game.dir, name);
+	const full = checkedPath(game.dir, name);
 	await fsp.mkdir(path.dirname(full), {recursive: true});
 	const fh = await fsp.open(full, fs.existsSync(full) ? 'r+' : 'w+');
 	handles.set(k, fh);
@@ -396,9 +421,29 @@ async function readAt(fh, pos, len) {
 	return got === len ? buf : buf.subarray(0, got);
 }
 
-async function patchDepot(client, game, job) {
+async function writeAt(fh, data, pos) {
+	for (let written = 0; written < data.length;) {
+		const {bytesWritten} = await fh.write(data, written, data.length - written, pos + written);
+		if (!bytesWritten) throw new Error('Short disk write');
+		written += bytesWritten;
+	}
+}
+
+async function patchDepot(client, game, job, guard = requireClosed, dl = new Downloader(client, job.owner || game.app, job.depot), options = {}) {
+	const candidate = path.join(job.dir, `checkpoint-${job.newId}.json`);
+	const previous = fs.existsSync(candidate) ? JSON.parse(fs.readFileSync(candidate, 'utf8')) : null;
+	const engine = options.engine || 'legacy';
+	if (!['legacy','window','native'].includes(engine) || (engine==='native' && !options.nativePath)) throw Error('Unknown patch engine');
+	if (previous && (previous.engine || 'legacy') !== engine) throw Error('Resume with the same patch engine');
+	const window = engine !== 'legacy' ? require('./patch-window') : null;
+	if (window && ((options.width!==undefined && (!Number.isInteger(options.width)||options.width<1||options.width>256)) ||
+		(options.readers!==undefined && (!Number.isInteger(options.readers)||options.readers<1||options.readers>8)))) {
+		throw Error('Invalid patch concurrency settings');
+	}
+	const spec = window?.validate(job);
+	if (previous && (!Number.isSafeInteger(previous.step) || previous.step<0 || previous.step>job.sched.steps.length ||
+		(window && (previous.v!==1 || previous.id!==spec.id)))) throw Error('Invalid patch checkpoint');
 	const {plan, sched} = job;
-	const dl = new Downloader(client, game.app, job.depot);
 	const {fh: stash, index} = await downloadAll(dl, job);
 	const fromStash = async sha => {
 		const e = index[sha];
@@ -407,85 +452,108 @@ async function patchDepot(client, game, job) {
 	};
 
 	const handles = new Map();
-	// grow files first so every destination exists
-	for (const f of plan.files) {
-		const fh = await openGameFile(game, f.filename, handles);
-		const {size} = await fh.stat();
-		if (size < f.size) await fh.truncate(f.size);
-	}
+	try {
+		guard();
+		const grown = new Set();
+		const checkpoint = candidate;
+		const start = previous?.step || 0;
+		const record = step => atomicWrite(checkpoint, JSON.stringify(window ? {v:1,engine,id:spec.id,step} : {step}));
+		// Claim the engine before any game file is written.
+		if (window && !previous) record(0);
+		// grow files first so every destination exists
+		for (const f of plan.files) {
+			const fh = await openGameFile(game, f.filename, handles);
+			const {size} = await fh.stat();
+			if (size < f.size) { await fh.truncate(f.size); grown.add(fh); }
+		}
 
-	const checkpoint = path.join(job.dir, `checkpoint-${job.newId}.json`);
-	const start = fs.existsSync(checkpoint) ? JSON.parse(fs.readFileSync(checkpoint, 'utf8')).step : 0;
-	if (start) log(`depot ${job.depot}: resuming at step ${start} of ${sched.steps.length}`);
-	const memStash = new Map();
-	const prog = progress('patch', patchBytes(job));
-	let fallbacks = 0;
-	for (let n = 0; n < sched.steps.length; n++) {
-		const {op, stash: toStash, fromStash: useStash} = sched.steps[n];
-		if (n < start) {
-			if (!toStash) prog.add(op.len);
-			continue;
+		if (start) log(`depot ${job.depot}: resuming at step ${start} of ${sched.steps.length}`);
+		const memStash = new Map();
+		const prog = progress('patch', window ? sched.steps.slice(start).reduce((n,s)=>n+(s.stash?0:s.op.len),0) : patchBytes(job));
+		if (window) {
+			const open = file => openGameFile(game, file, handles);
+			for (const f of new Set(sched.ops.filter(o=>o.src).map(o=>o.src.file))) await open(f);
+			await (engine==='native' ? require('./patch-native') : window).run({
+				exe:options.nativePath,root:game.dir,width:options.width,readers:options.readers,
+				steps:sched.steps,start,budget:spec.budget,open,read:readAt,write:options.write || writeAt,
+				fetch:async op => {
+					if (op.type==='download') {
+						const e=index[op.sha];
+						const cached=e && await readAt(stash,e.pos,e.len);
+						if (cached?.length===op.len && sha1(cached)===op.sha) return cached;
+					}
+					return dl.chunk(op.sha);
+				},
+				sync:async (step,dirty) => {
+					for (const h of new Set([...grown,...dirty])) await h.sync();
+					record(step);
+					grown.clear();
+				},
+				guard,progress:n=>prog.add(n),profile:options.profile,
+			});
+		} else
+		for (let n = 0; n < sched.steps.length; n++) {
+			const {op, stash: toStash, fromStash: useStash} = sched.steps[n];
+			if (n < start) {
+				if (!toStash) prog.add(op.len);
+				continue;
+			}
+			if (toStash) {
+				const src = await openGameFile(game, op.src.file, handles);
+				const buf = await readAt(src, op.src.offset, op.len);
+				if (sha1(buf) === op.sha) memStash.set(op.id, buf);
+				continue;
+			}
+			const dst = await openGameFile(game, op.file, handles);
+			let data;
+			if (op.type === 'download') {
+				data = await fromStash(op.sha);
+			} else if (useStash) {
+				data = memStash.get(op.id);
+				memStash.delete(op.id);
+			} else {
+				const src = await openGameFile(game, op.src.file, handles);
+				data = await readAt(src, op.src.offset, op.len);
+			}
+			if (!data || sha1(data) !== op.sha) {
+				// source no longer holds the expected data (old file differed, or resuming after a crash)
+				const cur = await readAt(dst, op.offset, op.len);
+				if (cur.length === op.len && sha1(cur) === op.sha) data = null;
+				else { data = await dl.chunk(op.sha); }
+			}
+			if (data) {
+				if (data.length !== op.len || sha1(data) !== op.sha) throw new Error('Invalid patch chunk');
+				await writeAt(dst, data, op.offset);
+			}
+			prog.add(op.len);
+			if (n % 2000 === 0) {
+				for (const h of handles.values()) await h.sync();
+				atomicWrite(checkpoint, JSON.stringify({step: n + 1}));
+				guard();
+			}
 		}
-		if (toStash) {
-			const src = await openGameFile(game, op.src.file, handles);
-			const buf = await readAt(src, op.src.offset, op.len);
-			if (sha1(buf) === op.sha) memStash.set(op.id, buf);
-			continue;
+		for (const f of plan.files) {
+			const fh = await openGameFile(game, f.filename, handles);
+			if (!window || (await fh.stat()).size !== f.size) await fh.truncate(f.size);
+			if (window) grown.add(fh);
 		}
-		const dst = await openGameFile(game, op.file, handles);
-		let data;
-		if (op.type === 'download') {
-			data = await fromStash(op.sha);
-		} else if (useStash) {
-			data = memStash.get(op.id);
-			memStash.delete(op.id);
-		} else {
-			const src = await openGameFile(game, op.src.file, handles);
-			data = await readAt(src, op.src.offset, op.len);
+		for (const h of window ? grown : handles.values()) await h.sync();
+		record(sched.steps.length);
+		for (const name of plan.deleted) {
+			const full = checkedPath(game.dir, name);
+			if (fs.existsSync(full)) fs.unlinkSync(full);
 		}
-		if (!data || sha1(data) !== op.sha) {
-			// source no longer holds the expected data (old file differed, or resuming after a crash)
-			const cur = await readAt(dst, op.offset, op.len);
-			if (sha1(cur) === op.sha) data = null;
-			else { data = await dl.chunk(op.sha); fallbacks++; }
-		}
-		if (data) await dst.write(data, 0, data.length, op.offset);
-		prog.add(op.len);
-		if (n % 2000 === 0) {
-			for (const h of handles.values()) await h.sync();
-			fs.writeFileSync(checkpoint, JSON.stringify({step: n}));
-		}
+	} finally {
+		await Promise.allSettled([...handles.values(), stash].map(h => h.close()));
 	}
-	for (const f of plan.files) {
-		const fh = await openGameFile(game, f.filename, handles);
-		await fh.truncate(f.size);
-	}
-	for (const h of handles.values()) { await h.sync(); await h.close(); }
-	fs.writeFileSync(checkpoint, JSON.stringify({step: sched.steps.length}));
-	for (const name of plan.deleted) {
-		const full = path.join(game.dir, name);
-		if (fs.existsSync(full)) fs.unlinkSync(full);
-	}
-	await stash.close();
-	log(`depot ${job.depot}: patch written (${fallbacks} chunks re-downloaded on the fly).`);
-}
-
-async function verifyDepot(game, job, dl, quiet) {
-	const prog = quiet ? {add() {}} : progress('verify', verifyBytes(job));
-	const result = await verifyFiles({directory: game.dir, files: job.plan.files,
-		readAt, download: sha => dl.chunk(sha), progress: prog, shouldSkip: gui.skipVerification});
-	verificationLog(result.skipped ? `depot ${job.depot}: verification skipped` : result.bad
-		? `depot ${job.depot}: verify repaired ${result.bad} chunks`
-		: `depot ${job.depot}: verify OK, every changed file matches the new build`);
-	return result;
+	log(`depot ${job.depot}: patch written and synced.`);
 }
 
 // ---------- Steam app manifest ----------
 
 function fixAcf(game, jobs, buildid) {
 	const text = fs.readFileSync(game.file, 'utf8');
-	fs.writeFileSync(path.join(game.state, `appmanifest_${game.app}.acf.bak`), text);
-	const set = (t, k, v) => t.replace(new RegExp(`("${k}"\\s+")[^"]*(")`), `$1${v}$2`);
+	const set = (t, k, v) => t.replace(new RegExp(`("${k}"\\s+")[^"]*(")`), (_, prefix, suffix) => prefix + v + suffix);
 	let t = text;
 	let total = 0;
 	for (const d of game.depots) {
@@ -493,24 +561,14 @@ function fixAcf(game, jobs, buildid) {
 		if (!job) { total += d.size; continue; }
 		const size = job.newM.files.reduce((s, f) => s + (f.flags & 64 ? 0 : f.size), 0);
 		total += size;
-		t = t.replace(new RegExp(`("${d.depot}"\\s*\\{\\s*"manifest"\\s+")\\d+("\\s*"size"\\s+")\\d+`), `$1${job.newId}$2${size}`);
+		t = t.replace(new RegExp(`("${d.depot}"\\s*\\{\\s*"manifest"\\s+")\\d+("\\s*"size"\\s+")\\d+`), (_, prefix, separator) => prefix + job.newId + separator + size);
 	}
 	for (const [k, v] of Object.entries({
 		StateFlags: '4', buildid, TargetBuildID: buildid, UpdateResult: '0', SizeOnDisk: String(total),
 		BytesToDownload: '0', BytesDownloaded: '0', BytesToStage: '0', BytesStaged: '0',
 		LastUpdated: String(Math.floor(Date.now() / 1000)),
 	})) t = set(t, k, v);
-	fs.writeFileSync(game.file, t);
-
-	// park leftover staging folders of Steam's own attempt so it doesn't resume it
-	const parked = path.join(game.state, 'parked-downloading');
-	const dlDir = `${game.lib}\\steamapps\\downloading`;
-	for (const n of fs.existsSync(dlDir) ? fs.readdirSync(dlDir) : []) {
-		if (n === String(game.app) || n.startsWith(`state_${game.app}_`) || jobs.some(j => n.startsWith(`depot_${j.depot}_`))) {
-			fs.mkdirSync(parked, {recursive: true});
-			fs.renameSync(path.join(dlDir, n), path.join(parked, n));
-		}
-	}
+	atomicWrite(game.file, t);
 	log(`${game.name}: Steam app manifest updated to build ${buildid}`);
 }
 
@@ -518,93 +576,75 @@ function fixAcf(game, jobs, buildid) {
 
 async function update(client, app) {
 	const game = openGame(app);
-	await closeSteam();
+	requireClosed();
 	const {jobs, buildid} = await prepare(client, game);
-	if (!jobs.length) {
-		log(`${game.name} is already up to date (build ${game.buildid}).`);
-		if (buildid && buildid !== game.buildid) fixAcf(game, [], buildid);
-		return;
-	}
+	if (!jobs.length || !/^\d+$/.test(String(buildid))) throw new Error('No valid target build to apply; Steam state unchanged');
+	preflight(game, jobs, downloadList);
+	requireClosed();
+	if (fs.readFileSync(game.file, 'utf8') !== game.text) throw new Error('Steam manifest changed during preparation');
+	const snapshot = backup(game);
+	log('Backup:', snapshot);
 	jobs.forEach(summary);
 	gui.setTotals(
 		jobs.reduce((s, j) => s + downloadList(j).reduce((a, o) => a + o.compressed, 0), 0),
 		jobs.reduce((s, j) => s + patchBytes(j), 0),
-		jobs.reduce((s, j) => s + verifyBytes(j), 0),
+		0,
 	);
 	for (const job of jobs) await patchDepot(client, game, job);
-	log('Download and patching complete.');
-	gui.setVerification({active: true});
-	try {
-		for (const job of jobs) {
-			if (gui.skipVerification()) break;
-			const dl = new Downloader(client, game.app, job.depot);
-			const result = await verifyDepot(game, job, dl);
-			if (result.skipped) break;
-			if (result.bad) {
-				const again = await verifyDepot(game, job, dl, true);
-				if (again.skipped) break;
-				if (again.bad) throw new Error(`depot ${job.depot}: ${again.bad} chunks still wrong after repair`);
-			}
-		}
-	} finally {
-		gui.setVerification({active: false});
-	}
-	gui.setVerification({message: gui.skipVerification() ? 'Verification skipped' : 'Verification complete'});
+
+	requireClosed();
+	if (fs.readFileSync(game.file, 'utf8') !== game.text) throw new Error('Steam manifest changed during patch');
+	parkStaging(libraries(), game.app, snapshot);
 	fixAcf(game, jobs, buildid);
 	for (const job of jobs) fs.rmSync(job.dir, {recursive: true, force: true});
-	log(`Done: ${game.name} is on build ${buildid}.${gui.skipVerification() ? ' Verification skipped.' : ''} Start Steam; optionally run Properties > Installed Files > Verify integrity once.`);
+	log('Update complete. You can start Steam now.');
 }
 
-(async () => {
-	const [cmd = 'gui', arg] = debug.argv;
-	fs.mkdirSync(STATE, {recursive: true});
-
-	if (cmd === 'gui') {
-		// double-clicked exe: choose a game in the browser page
-		gui.start();
-		try {
-			gui.set({games: listGames(), message: 'Choose a game to update'});
-			const app = await gui.waitForChoice();
-			const game = openGame(app);
-			gui.set({title: `Updating ${game.name}`});
-			const client = await login();
-			await update(client, app);
-			client.logOff();
-			gui.set({finished: true});
-		} catch (e) {
-			debug.error('fatal', e);
-			console.error('\nERROR:', e.message);
-			gui.set({error: e.message});
-		}
-		console.log('\nPress Enter to close.');
-		process.stdin.once('data', () => process.exit(0));
-		return;
-	}
+module.exports = {Downloader, downloadAll, resolveTargets, latestManifests, patchDepot, fixAcf, readAt};
+if (require.main === module) (async () => {
+	const [cmd, arg] = process.argv.slice(2);
 	if (cmd === 'list') {
 		for (const g of listGames()) console.log(String(g.app).padEnd(9), `${g.gb} GB`.padStart(9), g.updatePending ? ' update pending ' : '                ', g.name);
 		return process.exit(0);
 	}
-	if (!['plan', 'apply', 'verify'].includes(cmd) || !/^\d+$/.test(arg || '')) {
-		console.log('usage: node patcher.js [gui] | list | plan <appid> | apply <appid> | verify <appid> [-debug]');
+	if (!['plan', 'check', 'apply'].includes(cmd) || !/^\d+$/.test(arg || '')) {
+		console.log('usage: node patcher.js list | plan <appid> | check <appid> | apply <appid>');
 		return process.exit(1);
 	}
 	const app = Number(arg);
-	if (cmd === 'plan') {
+	if (cmd === 'check' && (!process.env.ARK_PATCH_STATE || !path.isAbsolute(STATE))) {
+		throw new Error('Set ARK_PATCH_STATE to an absolute scratch path (preferably on D:)');
+	}
+	if (cmd === 'plan' || cmd === 'check') {
 		const game = openGame(app);
 		const {jobs} = await prepare(null, game);
 		if (!jobs.length) log(`${game.name}: no newer manifest in Steam's depotcache`);
 		jobs.forEach(summary);
+		const stash = jobs.reduce((n, j) => n + downloadList(j).reduce((m, op) => m + op.len, 0), 0);
+		console.log('Cached-plan deduplicated stash:', gib(stash));
+		if (cmd === 'check') {
+			if (!jobs.length) throw new Error('No cached update to check');
+			for (const {volume, available, required} of preflight(game, jobs, downloadList)) {
+				console.log(volume, 'available:', gib(available), 'needed with margin:', gib(required));
+			}
+		}
 		return process.exit(0);
 	}
-	const client = await login();
-	if (cmd === 'apply') await update(client, app);
-	if (cmd === 'verify') {
-		const game = openGame(app);
-		const {jobs} = await prepare(client, game);
-		for (const job of jobs) await verifyDepot(game, job, new Downloader(client, app, job.depot));
+	if (!process.env.ARK_PATCH_STATE || !path.isAbsolute(STATE)) throw new Error('Set ARK_PATCH_STATE to an absolute scratch path (preferably on D:)');
+	if (app !== 2399830) throw new Error('Apply is limited to ARK: Survival Ascended');
+	requireClosed();
+	const lock = path.join(openGame(app).lib, 'steamapps', 'ark-patcher.lock');
+	const fd = fs.openSync(lock, 'wx');
+	let client;
+	try {
+		client = await login();
+		await update(client, app);
+	} finally {
+		try { if (client) client.logOff(); }
+		finally { fs.closeSync(fd); fs.unlinkSync(lock); }
 	}
-	client.logOff();
 	setTimeout(() => process.exit(0), 1000);
+
 })().catch(e => {
 	debug.error('fatal', e);
 	console.error('\nERROR:', e.message);
