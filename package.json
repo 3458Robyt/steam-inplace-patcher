@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test test-depots.js test-hardened.js test-local-qr.js test-patch-window.js test-schedule.js test-session-depot-cache.js test-verification.js"
+    "test": "node --test test-depots.js test-hardened.js test-launch-menu.js test-local-qr.js test-patch-window.js test-schedule.js test-session-depot-cache.js test-verification.js"
   },
   "keywords": [],
   "author": "",

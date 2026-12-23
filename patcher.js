@@ -15,7 +15,10 @@ const {loadManifest, buildPlan, schedule} = require('./plan.js');
 const gui = require('./gui.js');
 
 // as a single .exe, keep state next to the exe
-const HERE = require('node:sea').isSea() ? path.dirname(process.execPath) : __dirname;
+const SEA = require('node:sea').isSea();
+const HERE = SEA ? path.dirname(process.execPath) : __dirname;
+const MENU = SEA && process.argv.length === 2 && process.stdin.isTTY;
+const launcher = require('./launch-menu');
 const debug = require('./debug.js').createDebug([], HERE);
 if (debug.enabled) {
 	console.log('Debug log:', debug.file);
@@ -24,7 +27,8 @@ if (debug.enabled) {
 	process.on('warning', e => debug.error('warning', e));
 }
 const STEAM = require.main === module ? findSteam() : null;
-const STATE = process.env.ARK_PATCH_STATE || path.join(HERE, 'state');
+const STATE = process.env.ARK_PATCH_STATE || (SEA ? launcher.defaultState() : path.join(HERE, 'state'));
+const STATE_CONFIGURED = SEA || !!process.env.ARK_PATCH_STATE;
 const {checkedPath, preflight, backup, parkStaging, atomicWrite} = require('./safety');
 
 const sha1 = buf => crypto.createHash('sha1').update(buf).digest('hex');
@@ -182,6 +186,7 @@ async function qrLogin() {
 		qrPage = await showLocalQr(qrChallengeUrl);
 		console.log('Open the local QR page in your browser, then scan it in Steam Guard:');
 		console.log(qrPage.page);
+		if (MENU) launcher.openQr(qrPage.page);
 		return await authenticated;
 	} finally {
 		qrPage?.close();
@@ -602,17 +607,19 @@ async function update(client, app) {
 
 module.exports = {Downloader, downloadAll, resolveTargets, latestManifests, patchDepot, fixAcf, readAt};
 if (require.main === module) (async () => {
-	const [cmd, arg] = process.argv.slice(2);
+	const [cmd, arg] = MENU ? await launcher.choose(STATE) : process.argv.slice(2);
+	if (MENU && !cmd) return;
+	const finish = async () => { if (MENU) await launcher.pause(); process.exit(0); };
 	if (cmd === 'list') {
 		for (const g of listGames()) console.log(String(g.app).padEnd(9), `${g.gb} GB`.padStart(9), g.updatePending ? ' update pending ' : '                ', g.name);
-		return process.exit(0);
+		return finish();
 	}
 	if (!['plan', 'check', 'apply'].includes(cmd) || !/^\d+$/.test(arg || '')) {
 		console.log('usage: node patcher.js list | plan <appid> | check <appid> | apply <appid>');
 		return process.exit(1);
 	}
 	const app = Number(arg);
-	if (cmd === 'check' && (!process.env.ARK_PATCH_STATE || !path.isAbsolute(STATE))) {
+	if (cmd === 'check' && (!STATE_CONFIGURED || !path.isAbsolute(STATE))) {
 		throw new Error('Set ARK_PATCH_STATE to an absolute scratch path (preferably on D:)');
 	}
 	if (cmd === 'plan' || cmd === 'check') {
@@ -628,9 +635,9 @@ if (require.main === module) (async () => {
 				console.log(volume, 'available:', gib(available), 'needed with margin:', gib(required));
 			}
 		}
-		return process.exit(0);
+		return finish();
 	}
-	if (!process.env.ARK_PATCH_STATE || !path.isAbsolute(STATE)) throw new Error('Set ARK_PATCH_STATE to an absolute scratch path (preferably on D:)');
+	if (!STATE_CONFIGURED || !path.isAbsolute(STATE)) throw new Error('Set ARK_PATCH_STATE to an absolute scratch path (preferably on D:)');
 	if (app !== 2399830) throw new Error('Apply is limited to ARK: Survival Ascended');
 	requireClosed();
 	const lock = path.join(openGame(app).lib, 'steamapps', 'ark-patcher.lock');
@@ -643,10 +650,12 @@ if (require.main === module) (async () => {
 		try { if (client) client.logOff(); }
 		finally { fs.closeSync(fd); fs.unlinkSync(lock); }
 	}
-	setTimeout(() => process.exit(0), 1000);
+	if (MENU) console.log('ARK actualizado. Ya puedes abrir Steam.');
+	await finish();
 
-})().catch(e => {
+})().catch(async e => {
 	debug.error('fatal', e);
 	console.error('\nERROR:', e.message);
+	if (MENU) { try { await launcher.pause(); } catch {} }
 	process.exit(1);
 });
